@@ -1,0 +1,441 @@
+import re, os, hashlib, time
+from datetime import datetime
+from urllib.parse import urlparse, urlunparse
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from threading import Lock
+
+from bs4 import BeautifulSoup
+from selenium import webdriver
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.common.by import By
+from selenium.common.exceptions import (
+    TimeoutException, WebDriverException, NoSuchWindowException
+)
+from selenium.webdriver.support.ui import WebDriverWait
+from webdriver_manager.chrome import ChromeDriverManager
+
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import ParagraphStyle
+from reportlab.lib.units import mm
+from reportlab.lib import colors
+from reportlab.platypus import (
+    SimpleDocTemplate, Paragraph, Spacer,
+    HRFlowable, PageBreak, KeepTogether
+)
+from reportlab.lib.enums import TA_CENTER
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  CONFIG
+# ═════════════════════════════════════════════════════════════════════════════
+NUM_THREADS    = 5      # parallel Chrome windows
+PAGE_TIMEOUT   = 20     # seconds
+JS_WAIT        = 1.5    # seconds after load for JS
+TEMPLATE_LIMIT = 50     # max pages per URL pattern (0 = unlimited)
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  URL helpers  (same logic as Scraper 1)
+# ═════════════════════════════════════════════════════════════════════════════
+
+def normalise(url):
+    p = urlparse(url)
+    return urlunparse((p.scheme, p.netloc, p.path.rstrip("/"), "", "", "")).lower()
+
+def is_asset(url):
+    return bool(re.search(
+        r"\.(jpg|jpeg|png|gif|svg|webp|zip|css|js|ico|xml"
+        r"|json|woff|woff2|ttf|mp4|mp3|avi|mov|pdf)$", url, re.I))
+
+def url_signature(url):
+    parts = urlparse(url).path.rstrip("/").split("/")
+    sig = []
+    for p in parts:
+        if re.search(r'\d', p) or len(p) > 25 or p.count('-') > 1:
+            sig.append("{v}")
+        else:
+            sig.append(p)
+    return "/".join(sig)
+
+SKIP_RE = re.compile(
+    r"/(login|logout|signin|signout|register|signup|cart|checkout"
+    r"|wishlist|basket|account|profile|session|redirect|print|share"
+    r"|embed|api|feed|rss|sitemap|cdn-cgi|ajax"
+    r"|wp-json|wp-admin|wp-login|\.well-known)/", re.I)
+
+SKIP_PARAMS = re.compile(
+    r"[?&](page|p|pg|sort|order|filter|search|q|s|offset"
+    r"|start|from|limit|per_page|pagesize)=", re.I)
+
+LOCALE_RE = re.compile(
+    r"^/(in|mena|uk|au|ca|sg|ap|me|eu|de|fr|es|pt|it|nl|ae|za|ng|ke|gh|pk)(/|$)", re.I)
+
+def should_skip(url, domain):
+    p = urlparse(url)
+    if p.netloc != domain:      return True
+    if is_asset(url):           return True
+    if SKIP_RE.search(url):     return True
+    if SKIP_PARAMS.search(url): return True
+    if LOCALE_RE.match(p.path): return True
+    return False
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  Create a headless Chrome driver (one per thread)
+# ═════════════════════════════════════════════════════════════════════════════
+
+def make_driver():
+    opts = Options()
+    opts.add_argument("--headless=new")
+    opts.add_argument("--no-sandbox")
+    opts.add_argument("--disable-dev-shm-usage")
+    opts.add_argument("--disable-gpu")
+    opts.add_argument("--window-size=1280,800")
+    opts.add_argument("--blink-settings=imagesEnabled=false")   # no images = faster
+    opts.add_argument(
+        "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+    )
+    # Block images/fonts via Chrome preferences
+    prefs = {
+        "profile.managed_default_content_settings.images": 2,
+        "profile.managed_default_content_settings.fonts":  2,
+        "profile.managed_default_content_settings.stylesheets": 2,
+    }
+    opts.add_experimental_option("prefs", prefs)
+
+    service = Service(ChromeDriverManager().install())
+    driver  = webdriver.Chrome(service=service, options=opts)
+    driver.set_page_load_timeout(PAGE_TIMEOUT)
+    return driver
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  HTML parser
+# ═════════════════════════════════════════════════════════════════════════════
+BOILERPLATE = ["cookie","google analytics","privacy policy",
+               "enable javascript","enable cookies","accept cookies"]
+
+def parse_html(html, url):
+    soup = BeautifulSoup(html, "html.parser")
+    for tag in soup(["script","style","noscript","iframe","nav",
+                     "footer","aside","form","button","meta","link","header"]):
+        tag.decompose()
+
+    t = soup.find("title")
+    page_title = t.get_text(" ", strip=True) if t else url
+    content, seen = [], set()
+    TAGS = ["h1","h2","h3","h4","h5","h6","p","li"]
+
+    for el in soup.find_all(TAGS):
+        parent, skip = el.parent, False
+        while parent and parent.name:
+            if parent.name in TAGS:
+                skip = True; break
+            parent = parent.parent
+        if skip:
+            continue
+        text = re.sub(r"\s+", " ", el.get_text(" ", strip=True)).strip()
+        if not text or len(text) < 4: continue
+        if any(b in text.lower() for b in BOILERPLATE): continue
+        if text in seen: continue
+        seen.add(text)
+        content.append({"tag": el.name, "text": text})
+
+    return page_title, content
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  Scrape one page using a Selenium driver
+# ═════════════════════════════════════════════════════════════════════════════
+
+def scrape_one(driver, url, domain):
+    try:
+        driver.get(url)
+        time.sleep(JS_WAIT)   # wait for JS rendering
+
+        # Check we're still on same domain (not redirected elsewhere)
+        current = driver.current_url
+        if urlparse(current).netloc != domain:
+            return None
+
+        html  = driver.page_source
+        links = []
+        for el in driver.find_elements(By.TAG_NAME, "a"):
+            try:
+                href = el.get_attribute("href")
+                if href:
+                    links.append(href.split("#")[0].rstrip("/"))
+            except Exception:
+                pass
+
+        title, content = parse_html(html, current)
+        return {
+            "url":     current,
+            "title":   title,
+            "content": content,
+            "links":   links,
+            "hash":    hashlib.md5(html.encode()).hexdigest(),
+        }
+
+    except TimeoutException:
+        return None
+    except (WebDriverException, NoSuchWindowException):
+        return None
+    except Exception:
+        return None
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  Thread worker function
+# ═════════════════════════════════════════════════════════════════════════════
+
+def thread_worker(worker_id, domain, pending, seen_norm, seen_hash,
+                  template_count, results, lock, template_limit):
+    driver = make_driver()
+    print(f"  [Thread {worker_id}] Started")
+
+    try:
+        while True:
+            url = None
+            with lock:
+                if pending:
+                    url = pending.pop(0)
+
+            if url is None:
+                time.sleep(0.3)
+                with lock:
+                    if not pending:
+                        break
+                continue
+
+            # Template limit check
+            if template_limit:
+                sig = url_signature(url)
+                with lock:
+                    if template_count[sig] >= template_limit:
+                        continue
+                    template_count[sig] += 1
+
+            data = scrape_one(driver, url, domain)
+            time.sleep(0.2)
+
+            if data is None:
+                continue
+
+            with lock:
+                if data["hash"] in seen_hash:
+                    continue
+                seen_hash.add(data["hash"])
+                results.append((data["url"], data["title"], data["content"]))
+                idx = len(results)
+
+            print(f"  [T{worker_id}][{idx}] {data['url']}")
+            print(f"          ↳ {len(data['content'])} items | "
+                  f"{len(pending)} queued")
+
+            with lock:
+                for link in data["links"]:
+                    link = link.split("#")[0].rstrip("/")
+                    norm = normalise(link)
+                    if (not should_skip(link, domain)
+                            and norm not in seen_norm):
+                        seen_norm.add(norm)
+                        pending.append(link)
+    finally:
+        driver.quit()
+        print(f"  [Thread {worker_id}] Finished")
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  Main crawler
+# ═════════════════════════════════════════════════════════════════════════════
+
+def crawl(start_url, template_limit=TEMPLATE_LIMIT):
+    domain         = urlparse(start_url).netloc
+    seen_norm      = {normalise(start_url)}
+    seen_hash      = set()
+    template_count = defaultdict(int)
+    pending        = [start_url]
+    results        = []
+    lock           = Lock()
+
+    print(f"\n  Domain   : {domain}")
+    print(f"  Threads  : {NUM_THREADS} parallel Chrome windows")
+    print(f"  Template : {'unlimited' if not template_limit else template_limit} pages/pattern")
+    print(f"  Press Ctrl+C to stop early\n")
+
+    with ThreadPoolExecutor(max_workers=NUM_THREADS) as executor:
+        futures = [
+            executor.submit(
+                thread_worker, i+1, domain, pending, seen_norm,
+                seen_hash, template_count, results, lock, template_limit
+            )
+            for i in range(NUM_THREADS)
+        ]
+        for f in as_completed(futures):
+            try:
+                f.result()
+            except Exception as e:
+                print(f"  Worker error: {e}")
+
+    print(f"\n  Total pages scraped: {len(results)}")
+    return results
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  PDF builder  (same as Scraper 1)
+# ═════════════════════════════════════════════════════════════════════════════
+
+def build_pdf(pages, start_url, out):
+    doc = SimpleDocTemplate(out, pagesize=A4,
+        leftMargin=22*mm, rightMargin=22*mm,
+        topMargin=22*mm, bottomMargin=22*mm)
+
+    DARK  = colors.HexColor("#16213e")
+    BLUE  = colors.HexColor("#0f3460")
+    LBLUE = colors.HexColor("#e94560")
+    GRAY  = colors.HexColor("#555555")
+    LGRAY = colors.HexColor("#888888")
+    BODY  = colors.HexColor("#2d2d2d")
+
+    def S(n, **k): return ParagraphStyle(n, **k)
+    s = {
+        "ct": S("ct", fontSize=24, textColor=DARK, alignment=TA_CENTER,
+                fontName="Helvetica-Bold", spaceAfter=8, leading=30),
+        "cm": S("cm", fontSize=10, textColor=LGRAY, alignment=TA_CENTER,
+                spaceAfter=20, leading=16),
+        "th": S("th", fontSize=12, textColor=DARK, fontName="Helvetica-Bold",
+                spaceAfter=8, spaceBefore=4),
+        "ti": S("ti", fontSize=9, textColor=BODY, leading=14, spaceAfter=1),
+        "tu": S("tu", fontSize=7, textColor=LBLUE, leading=10,
+                leftIndent=12, spaceAfter=7, fontName="Helvetica-Oblique"),
+        "bn": S("bn", fontSize=13, textColor=colors.white, backColor=DARK,
+                fontName="Helvetica-Bold", spaceBefore=0, spaceAfter=0,
+                borderPad=(5,5,5,5), leading=18),
+        "bu": S("bu", fontSize=8, textColor=LBLUE, fontName="Helvetica-Oblique",
+                spaceAfter=10, spaceBefore=4, leading=11),
+        "h1": S("h1", fontSize=15, textColor=DARK, fontName="Helvetica-Bold",
+                spaceBefore=14, spaceAfter=6, leading=20, keepWithNext=True),
+        "h2": S("h2", fontSize=13, textColor=BLUE, fontName="Helvetica-Bold",
+                spaceBefore=12, spaceAfter=5, leading=18, keepWithNext=True),
+        "h3": S("h3", fontSize=11, textColor=GRAY, fontName="Helvetica-Bold",
+                spaceBefore=10, spaceAfter=4, leading=16, keepWithNext=True),
+        "h4": S("h4", fontSize=10, textColor=GRAY, fontName="Helvetica-Bold",
+                spaceBefore=8, spaceAfter=3, leading=14, keepWithNext=True),
+        "bo": S("bo", fontSize=9, textColor=BODY, leading=15, spaceAfter=7, spaceBefore=2),
+        "li": S("li", fontSize=9, textColor=BODY, leading=14, leftIndent=14, spaceAfter=4),
+        "ft": S("ft", fontSize=7, textColor=colors.HexColor("#bbbbbb"), alignment=TA_CENTER),
+    }
+    tm = {"h1":s["h1"],"h2":s["h2"],"h3":s["h3"],
+          "h4":s["h4"],"h5":s["h4"],"h6":s["h4"],
+          "p":s["bo"],"li":s["li"]}
+
+    def sf(t):
+        return t.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
+
+    story = [Spacer(1, 25*mm)]
+    story.append(Paragraph(sf(urlparse(start_url).netloc), s["ct"]))
+    story.append(Paragraph(
+        f"Scraped with Selenium &nbsp;|&nbsp; {len(pages)} pages "
+        f"&nbsp;|&nbsp; {datetime.now().strftime('%d %B %Y, %H:%M')}",
+        s["cm"]))
+    story.append(HRFlowable(width="100%", thickness=2, color=DARK, spaceAfter=14))
+    story.append(Paragraph("Pages Scraped", s["th"]))
+    for i, (url, title, _) in enumerate(pages, 1):
+        story.append(Paragraph(f"<b>{i}.</b>  {sf(title)}", s["ti"]))
+        story.append(Paragraph(sf(url), s["tu"]))
+    story.append(PageBreak())
+
+    for idx, (url, title, content) in enumerate(pages, 1):
+        hdr = [Spacer(1,2*mm), Paragraph(sf(title), s["bn"]),
+               Paragraph(sf(url), s["bu"])]
+        if not content:
+            hdr.append(Paragraph("No content extracted.", s["bo"]))
+            story.append(KeepTogether(hdr))
+        else:
+            pre = "• " if content[0]["tag"] == "li" else ""
+            try:
+                hdr.append(Paragraph(pre + sf(content[0]["text"]),
+                                     tm.get(content[0]["tag"], s["bo"])))
+            except Exception: pass
+            story.append(KeepTogether(hdr))
+            for item in content[1:]:
+                pre = "• " if item["tag"] == "li" else ""
+                try:
+                    story.append(Paragraph(pre + sf(item["text"]),
+                                           tm.get(item["tag"], s["bo"])))
+                except Exception: pass
+        if idx < len(pages):
+            story.append(Spacer(1, 8*mm))
+            story.append(HRFlowable(width="100%", thickness=0.5,
+                color=colors.HexColor("#cccccc"), spaceAfter=0))
+            story.append(PageBreak())
+
+    story.append(Spacer(1, 12*mm))
+    story.append(HRFlowable(width="100%", thickness=0.5,
+        color=colors.HexColor("#dddddd"), spaceAfter=5))
+    story.append(Paragraph(
+        f"Generated by Selenium Web Scraper &nbsp;|&nbsp; "
+        f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", s["ft"]))
+    doc.build(story)
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  Entry point
+# ═════════════════════════════════════════════════════════════════════════════
+
+def make_filename(url):
+    name = re.sub(r"https?://", "", url)
+    name = re.sub(r"[^\w]", "_", name).strip("_")
+    return re.sub(r"_+", "_", name)[:50] + "_selenium.pdf"
+
+def main():
+    print("=" * 60)
+    print("   Selenium Website Scraper -> PDF")
+    print("=" * 60)
+
+    url = input("\nEnter website URL: ").strip()
+    if not url.startswith("http"):
+        url = "https://" + url
+
+    print("""
+Template limit = max pages per URL pattern.
+  0   = No limit
+  50  = Default
+  100 = Scrape more
+""")
+    t = input("Template limit? (press Enter for 50): ").strip()
+    template_limit = int(t) if t.isdigit() else 50
+
+    output_file = make_filename(url)
+    start_time  = datetime.now()
+
+    print(f"\n Launching {NUM_THREADS} Chrome windows...")
+    print(f" Press Ctrl+C anytime to stop\n")
+
+    pages = []
+    try:
+        pages = crawl(url, template_limit)
+    except KeyboardInterrupt:
+        print("\n Stopped — saving...")
+
+    if not pages:
+        print("\n No pages scraped.")
+        return
+
+    elapsed    = (datetime.now() - start_time).seconds
+    mins, secs = divmod(elapsed, 60)
+
+    print(f"\n Building PDF...")
+    build_pdf(pages, url, output_file)
+    print(f"\n Done!")
+    print(f"   PDF      : {output_file}")
+    print(f"   Location : {os.path.abspath(output_file)}")
+    print(f"   Pages    : {len(pages)}")
+    print(f"   Time     : {mins}m {secs}s")
+
+if __name__ == "__main__":
+    main()
